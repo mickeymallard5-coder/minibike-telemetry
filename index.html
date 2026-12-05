@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#12151f">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Mini Bike Telemetry</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; }
+  html, body { height: 100%; }
+  body {
+    background: #0a0b10; color: #e0e6ed;
+    display: flex; flex-direction: column;
+    height: 100vh; height: 100dvh; /* dvh accounts for mobile browser toolbars */
+    overflow: hidden;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  #dashboard {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    padding: 12px;
+    background: #12151f;
+    border-bottom: 2px solid #00f0ff33;
+  }
+
+  .metric-card {
+    background: #181d2c;
+    border: 1px solid #00f0ff22;
+    border-radius: 8px;
+    padding: 8px 12px;
+    text-align: center;
+  }
+
+  .metric-card.full-width {
+    grid-column: span 2;
+    padding: 14px 12px;
+    background: radial-gradient(circle at center, #1e2638 0%, #131722 100%);
+    border: 1px solid #00f0ff66;
+  }
+
+  .label { font-size: 11px; text-transform: uppercase; color: #798bad; letter-spacing: 1px; }
+  .value { font-size: 26px; font-weight: 700; color: #fff; text-shadow: 0 0 10px rgba(0,240,255,0.3); font-variant-numeric: tabular-nums; }
+  .value.speed { font-size: 58px; color: #00f0ff; text-shadow: 0 0 16px rgba(0,240,255,0.6); line-height: 1; margin: 6px 0; }
+  .unit { font-size: 13px; color: #798bad; font-weight: 400; margin-left: 2px; }
+  #gps-status.bad { color: #ff8a3d; }
+  #gps-status.good { color: #3dff9a; }
+
+  #map-wrap { flex: 1; position: relative; min-height: 0; }
+  #map { position: absolute; inset: 0; background: #0d111a; }
+  #btn-recenter {
+    position: absolute; right: 10px; bottom: 10px; z-index: 1000;
+    width: 44px; height: 44px; flex: none; padding: 0;
+    border-radius: 50%; border: 1px solid #00f0ff66;
+    background: #12151fdd; color: #00f0ff; font-size: 20px;
+    display: none;
+  }
+
+  #controls {
+    display: flex;
+    gap: 8px;
+    padding: 10px 12px;
+    background: #12151f;
+    border-top: 1px solid #00f0ff22;
+  }
+
+  button {
+    flex: 1;
+    padding: 14px;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    font-weight: 700;
+    text-transform: uppercase;
+    cursor: pointer;
+    letter-spacing: 1px;
+  }
+
+  #btn-record { background: #00f0ff; color: #050811; }
+  #btn-record.recording { background: #ff3366; color: #fff; }
+  #btn-export { background: #222a3d; color: #8ba2c4; border: 1px solid #33405c; }
+  #btn-export:disabled { opacity: 0.4; cursor: not-allowed; }
+</style>
+</head>
+<body>
+
+<div id="dashboard">
+  <div class="metric-card full-width">
+    <div class="label">Ground Speed</div>
+    <div class="value speed"><span id="val-speed">0.0</span><span class="unit">MPH</span></div>
+    <div class="label" id="gps-status">GPS: Searching...</div>
+  </div>
+  <div class="metric-card">
+    <div class="label">Top Speed</div>
+    <div class="value"><span id="val-max-speed">0.0</span><span class="unit">MPH</span></div>
+  </div>
+  <div class="metric-card">
+    <div class="label">Distance</div>
+    <div class="value"><span id="val-distance">0.00</span><span class="unit">MI</span></div>
+  </div>
+  <div class="metric-card">
+    <div class="label">Elapsed Time</div>
+    <div class="value" id="val-time">0:00</div>
+  </div>
+  <div class="metric-card">
+    <div class="label">Avg (Moving)</div>
+    <div class="value"><span id="val-avg-speed">0.0</span><span class="unit">MPH</span></div>
+  </div>
+</div>
+
+<div id="map-wrap">
+  <div id="map"></div>
+  <button id="btn-recenter" title="Follow my position">&#8982;</button>
+</div>
+
+<div id="controls">
+  <button id="btn-record">Start Ride</button>
+  <button id="btn-export" disabled>Export GPX</button>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous"></script>
+<script>
+  // ---- Tunables ---------------------------------------------------------
+  const MPS_TO_MPH = 2.23694;
+  const M_TO_MI = 0.000621371;
+  const MAX_ACCURACY_M = 25;      // ignore fixes worse than this
+  const MAX_PLAUSIBLE_MPH = 60;   // anything faster is treated as a GPS glitch
+  const MOVING_MPH = 1.5;         // below this we consider the bike stopped
+  const STORAGE_KEY = 'minibike_ride_v1';
+
+  // ---- State ------------------------------------------------------------
+  let isRecording = false;
+  let trackLog = [];              // accepted points {lat, lon, ele, time, speed}
+  let totalDistanceMeters = 0;
+  let maxSpeedMph = 0;
+  let movingMs = 0;
+  let startTime = null;
+  let timerInterval = null;
+  let watchId = null;
+  let wakeLock = null;
+
+  let prevFix = null;             // last raw fix we accepted: {lat, lon, t}
+  let lastCounted = null;         // last point distance was measured from
+  let recentSpeeds = [];          // for smoothing
+  let hasCentered = false;
+  let followMe = true;
+  let lastSaveAt = 0;
+
+  const $ = (id) => document.getElementById(id);
+  const btnRecord = $('btn-record');
+  const btnExport = $('btn-export');
+  const btnRecenter = $('btn-recenter');
+
+  // ---- Map --------------------------------------------------------------
+  const map = L.map('map', { zoomControl: false }).setView([39.8, -98.6], 4);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap'
+  }).addTo(map);
+
+  const pathPolyline = L.polyline([], { color: '#00f0ff', weight: 5, opacity: 0.8 }).addTo(map);
+  const bikeMarker = L.circleMarker([0, 0], {
+    radius: 7, fillColor: '#00f0ff', color: '#ffffff', weight: 2, opacity: 0, fillOpacity: 0
+  }).addTo(map);
+
+  // Stop auto-following when the user drags the map; show a recenter button
+  map.on('dragstart', () => { followMe = false; btnRecenter.style.display = 'block'; });
+  btnRecenter.addEventListener('click', () => {
+    followMe = true;
+    btnRecenter.style.display = 'none';
+    map.panTo(bikeMarker.getLatLng());
+  });
+
+  // ---- Helpers ----------------------------------------------------------
+  function computeDistance(lat1, lon1, lat2, lon2) {
+    const R = 6371e3;
+    const φ1 = lat1 * Math.PI / 180;
+    const φ2 = lat2 * Math.PI / 180;
+    const Δφ = (lat2 - lat1) * Math.PI / 180;
+    const Δλ = (lon2 - lon1) * Math.PI / 180;
+    const a = Math.sin(Δφ/2) ** 2 + Math.cos(φ1) * Math.cos(φ2) * Math.sin(Δλ/2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function formatDuration(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const ss = String(s).padStart(2, '0');
+    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+  }
+
+  function setStatus(text, cls) {
+    const el = $('gps-status');
+    el.textContent = text;
+    el.className = 'label' + (cls ? ' ' + cls : '');
+  }
+
+  function updateStatsDisplay() {
+    $('val-distance').textContent = (totalDistanceMeters * M_TO_MI).toFixed(2);
+    $('val-max-speed').textContent = maxSpeedMph.toFixed(1);
+    const movingHours = movingMs / 3600000;
+    const avg = movingHours > 0 ? (totalDistanceMeters * M_TO_MI) / movingHours : 0;
+    $('val-avg-speed').textContent = avg.toFixed(1);
+    if (startTime) $('val-time').textContent = formatDuration(Date.now() - startTime);
+  }
+
+  // ---- GPS handling -----------------------------------------------------
+  function handlePosition(pos) {
+    const c = pos.coords;
+    const lat = c.latitude, lon = c.longitude;
+    const t = pos.timestamp || Date.now();
+    const latLng = [lat, lon];
+
+    bikeMarker.setLatLng(latLng);
+    bikeMarker.setStyle({ opacity: 1, fillOpacity: 1 });
+
+    if (!hasCentered) {
+      map.setView(latLng, 17);
+      hasCentered = true;
+    } else if (followMe) {
+      map.panTo(latLng, { animate: true, duration: 0.5 });
+    }
+
+    // Reject low-accuracy fixes (common right after startup or under trees)
+    if (c.accuracy > MAX_ACCURACY_M) {
+      setStatus(`GPS weak: ±${Math.round(c.accuracy)}m — waiting for better fix`, 'bad');
+      return;
+    }
+    setStatus(`GPS Accuracy: ±${Math.round(c.accuracy)}m`, 'good');
+
+    // Work out speed: prefer the device's Doppler speed, fall back to position delta
+    let speedMps = null;
+    let dtSec = prevFix ? (t - prevFix.t) / 1000 : 0;
+    const jump = prevFix ? computeDistance(prevFix.lat, prevFix.lon, lat, lon) : 0;
+
+    if (c.speed !== null && c.speed !== undefined && !isNaN(c.speed)) {
+      speedMps = c.speed;
+    } else if (prevFix && dtSec > 0.2) {
+      speedMps = jump / dtSec;
+    }
+
+    // Drop teleport glitches entirely
+    if (prevFix && dtSec > 0 && (jump / dtSec) * MPS_TO_MPH > MAX_PLAUSIBLE_MPH * 1.5) {
+      return;
+    }
+    prevFix = { lat, lon, t };
+
+    let rawMph = speedMps !== null ? speedMps * MPS_TO_MPH : 0;
+    if (rawMph > MAX_PLAUSIBLE_MPH) rawMph = recentSpeeds.length ? recentSpeeds[recentSpeeds.length - 1] : 0;
+
+    // Smooth over the last 3 readings
+    recentSpeeds.push(rawMph);
+    if (recentSpeeds.length > 3) recentSpeeds.shift();
+    let speedMph = recentSpeeds.reduce((a, b) => a + b, 0) / recentSpeeds.length;
+    if (speedMph < 1.0) speedMph = 0;   // kill jitter at a standstill
+
+    $('val-speed').textContent = speedMph.toFixed(1);
+
+    if (!isRecording) return;
+
+    // Use the lower of raw and smoothed speed so "stopped" registers immediately
+    const moving = Math.min(rawMph, speedMph) >= MOVING_MPH;
+    if (moving && dtSec > 0 && dtSec < 10) movingMs += dtSec * 1000;
+    if (speedMph > maxSpeedMph) maxSpeedMph = speedMph;
+
+    const point = {
+      lat, lon,
+      ele: (c.altitude !== null && c.altitude !== undefined) ? c.altitude : null,
+      time: new Date(t).toISOString(),
+      speed: speedMph
+    };
+
+    if (!lastCounted) {
+      lastCounted = point;
+      trackLog.push(point);
+      pathPolyline.addLatLng(latLng);
+    } else {
+      const delta = computeDistance(lastCounted.lat, lastCounted.lon, lat, lon);
+      // While moving, count small steps. While stopped, only count if we've clearly drifted
+      // farther than the GPS error (e.g. pushing the bike slowly).
+      const threshold = moving ? 2 : Math.max(15, c.accuracy * 2);
+      if (delta >= threshold) {
+        totalDistanceMeters += delta;
+        lastCounted = point;
+        trackLog.push(point);
+        pathPolyline.addLatLng(latLng);
+      }
+    }
+
+    updateStatsDisplay();
+    saveRide(false);
+  }
+
+  function handleError(err) {
+    const msgs = {
+      1: 'GPS blocked — allow location for this site',
+      2: 'GPS unavailable — go outside / turn on location',
+      3: 'GPS timeout — still searching...'
+    };
+    setStatus(msgs[err.code] || `GPS Error: ${err.message}`, 'bad');
+  }
+
+  function startTracking() {
+    if (!('geolocation' in navigator)) {
+      setStatus('Geolocation not supported on this browser', 'bad');
+      return;
+    }
+    if (!window.isSecureContext) {
+      setStatus('GPS needs HTTPS — host this page securely', 'bad');
+    }
+    if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+    watchId = navigator.geolocation.watchPosition(handlePosition, handleError, {
+      enableHighAccuracy: true,
+      maximumAge: 0,
+      timeout: 15000
+    });
+  }
+
+  // ---- Screen wake lock (keeps the screen on so tracking doesn't pause) ----
+  async function requestWakeLock() {
+    if (!('wakeLock' in navigator)) return;
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } catch (e) { /* battery saver or not allowed — ignore */ }
+  }
+  function releaseWakeLock() {
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      if (isRecording && !wakeLock) requestWakeLock();
+      startTracking(); // some browsers drop the watch while hidden
+    } else {
+      saveRide(true);
+    }
+  });
+  window.addEventListener('pagehide', () => saveRide(true));
+
+  // ---- Persistence (survive refresh / tab kill) ---------------------------
+  function saveRide(force) {
+    if (!force && Date.now() - lastSaveAt < 5000) return;
+    lastSaveAt = Date.now();
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        isRecording, trackLog, totalDistanceMeters, maxSpeedMph, movingMs, startTime, lastCounted,
+        endTime: isRecording ? null : (trackLog.length ? Date.parse(trackLog[trackLog.length - 1].time) : null)
+      }));
+    } catch (e) { /* storage full — not fatal */ }
+  }
+
+  function restoreRide() {
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY)); } catch (e) { return; }
+    if (!saved || !saved.trackLog) return;
+
+    trackLog = saved.trackLog;
+    totalDistanceMeters = saved.totalDistanceMeters || 0;
+    maxSpeedMph = saved.maxSpeedMph || 0;
+    movingMs = saved.movingMs || 0;
+    startTime = saved.startTime;
+    lastCounted = saved.lastCounted;
+
+    pathPolyline.setLatLngs(trackLog.map(p => [p.lat, p.lon]));
+    if (trackLog.length > 1) {
+      map.fitBounds(pathPolyline.getBounds(), { padding: [20, 20] });
+      hasCentered = true;
+    }
+    updateStatsDisplay();
+
+    if (saved.isRecording) {
+      beginRecordingUI();
+    } else {
+      if (saved.endTime && startTime) $('val-time').textContent = formatDuration(saved.endTime - startTime);
+      btnExport.disabled = trackLog.length === 0;
+    }
+  }
+
+  // ---- Record / stop ------------------------------------------------------
+  function beginRecordingUI() {
+    isRecording = true;
+    btnRecord.textContent = 'Stop Ride';
+    btnRecord.className = 'recording';
+    btnExport.disabled = true;
+    clearInterval(timerInterval);
+    timerInterval = setInterval(() => {
+      $('val-time').textContent = formatDuration(Date.now() - startTime);
+    }, 1000);
+    requestWakeLock();
+  }
+
+  btnRecord.addEventListener('click', () => {
+    if (!isRecording) {
+      if (trackLog.length > 0 && !confirm('Start a new ride? The previous ride will be cleared (export it first if you want to keep it).')) {
+        return;
+      }
+      trackLog = [];
+      totalDistanceMeters = 0;
+      maxSpeedMph = 0;
+      movingMs = 0;
+      lastCounted = null;
+      recentSpeeds = [];
+      startTime = Date.now();
+      pathPolyline.setLatLngs([]);
+      followMe = true;
+      btnRecenter.style.display = 'none';
+      updateStatsDisplay();
+      beginRecordingUI();
+      saveRide(true);
+    } else {
+      isRecording = false;
+      clearInterval(timerInterval);
+      releaseWakeLock();
+      btnRecord.textContent = 'Start Ride';
+      btnRecord.className = '';
+      btnExport.disabled = trackLog.length === 0;
+      saveRide(true);
+    }
+  });
+
+  // ---- GPX export ---------------------------------------------------------
+  btnExport.addEventListener('click', () => {
+    if (trackLog.length === 0) return;
+    let gpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="MiniBikeTelemetry" xmlns="http://www.topografix.com/GPX/1/1">
+<trk><name>Mini Bike Run ${trackLog[0].time.slice(0, 10)}</name><trkseg>\n`;
+    trackLog.forEach(pt => {
+      const ele = pt.ele !== null && pt.ele !== undefined ? `<ele>${pt.ele.toFixed(1)}</ele>` : '';
+      gpx += `  <trkpt lat="${pt.lat.toFixed(7)}" lon="${pt.lon.toFixed(7)}">${ele}<time>${pt.time}</time></trkpt>\n`;
+    });
+    gpx += `</trkseg></trk></gpx>`;
+
+    const blob = new Blob([gpx], { type: 'application/gpx+xml' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `minibike_ride_${trackLog[0].time.slice(0, 19).replace(/[:T]/g, '-')}.gpx`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000); // revoking immediately can cancel the download
+  });
+
+  // ---- Boot ---------------------------------------------------------------
+  restoreRide();
+  startTracking();
+
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+</script>
+</body>
+</html>
